@@ -58,8 +58,11 @@
   .b-training   { background: #1d4ed8; color: #dbeafe; }
   .b-validating { background: #7e22ce; color: #f3e8ff; }
   .b-returned   { background: #a16207; color: #fef9c3; }
+  .b-pruned     { background: #9a3412; color: #ffedd5; }
   .b-judged     { background: #166534; color: #dcfce7; }
   .b-ignored, .b-cancelled { background: #7f1d1d; color: #fee2e2; }
+  .b-yes { background: #9a3412; color: #ffedd5; }
+  .b-no  { background: #334155; color: #cbd5e1; }
   tr.best td { background: rgba(74, 222, 128, .08); }
   .note { color: var(--muted); font-size: 12px; }
   .status-pill { font-size: 13px; padding: 4px 12px; border-radius: 999px; }
@@ -78,7 +81,8 @@
   <h1>UPS 过热预警模型 · 逻辑回归训练页</h1>
   <div class="sub">
     FastAPI + NumPy · 全批量梯度下降 · 验证异步乱序返回、按轮号判定、连续 2 轮未刷新最低损失即早停 ·
-    在途（已发起未判定）轮次上限 <code>3</code>
+    在途（已发起未判定）轮次上限 <code>3</code> ·
+    验证支持<code>完整验证</code>与<code>分段剪枝验证</code>（已验样本足以证明整集均值不能刷新已判定最低值即跳过余下样本）
   </div>
 
   <div class="grid">
@@ -94,6 +98,13 @@
           <input id="jitter" type="checkbox" checked />
           <label for="jitter">延迟加随机抖动（制造乱序返回）</label>
         </div>
+        <label for="valMode">验证方式</label>
+        <select id="valMode" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)">
+          <option value="full">完整验证（每轮算完整个验证集）</option>
+          <option value="pruned">剪枝验证（分段计算，可提前截断）</option>
+        </select>
+        <label for="valSegments">剪枝验证分段数（val_segments，仅剪枝方式生效）</label>
+        <input id="valSegments" type="number" min="1" max="100" value="5" />
         <label for="lr">学习率（训练集含误标注，偏大时验证损失会反弹，便于演示早停）</label>
         <input id="lr" type="number" min="0.01" max="20" step="0.05" value="1.1" />
         <button id="startBtn">开始训练</button>
@@ -104,11 +115,13 @@
         <h2>训练结论</h2>
         <div class="stat">
           <div class="card"><div class="k">状态</div><div class="v" id="stStatus">-</div></div>
+          <div class="card"><div class="k">验证方式</div><div class="v" id="stValMode">-</div></div>
           <div class="card"><div class="k">最低损失轮（并列取最早）</div><div class="v" id="stBest">-</div></div>
           <div class="card"><div class="k">最低验证损失</div><div class="v" id="stLoss">-</div></div>
           <div class="card"><div class="k">该轮验证准确率</div><div class="v" id="stAcc">-</div></div>
           <div class="card"><div class="k">在途峰值 / 上限</div><div class="v" id="stPeak">-</div></div>
           <div class="card"><div class="k">连续未刷新</div><div class="v" id="stStale">-</div></div>
+          <div class="card"><div class="k">截断轮数</div><div class="v" id="stPruned">-</div></div>
         </div>
         <div id="reason" class="note"></div>
         <button id="dlBtn" class="secondary" disabled>下载最低损失轮权重 (.npz)</button>
@@ -122,19 +135,21 @@
         <span><span class="badge b-training">训练中</span></span>
         <span><span class="badge b-validating">验证在途</span></span>
         <span><span class="badge b-returned">已返回待判定</span></span>
+        <span><span class="badge b-pruned">剪枝截断待判定</span></span>
         <span><span class="badge b-judged">已判定</span></span>
         <span><span class="badge b-ignored">忽略/取消</span></span>
-        <span class="note">（乱序时可看到后轮先变“已返回”，但仍等前轮判定）</span>
+        <span class="note">（乱序时可看到后轮先变“已返回”，但仍等前轮判定；截断轮不计整集损失，只计一次未刷新）</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>轮号</th><th>状态</th><th class="num">训练损失</th>
-              <th class="num">验证损失</th><th>说明</th>
+              <th class="num">验证损失</th><th class="num">已验样本</th>
+              <th>是否截断</th><th>说明</th>
             </tr>
           </thead>
-          <tbody id="tbody"><tr><td colspan="5" class="note">尚未开始训练</td></tr></tbody>
+          <tbody id="tbody"><tr><td colspan="7" class="note">尚未开始训练</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -146,9 +161,10 @@ let sessionId = null, timer = null;
 
 const STATE_LABEL = {
   pending: "待训练", training: "训练中", validating: "验证在途",
-  returned: "已返回待判定", judged: "已判定",
+  returned: "已返回待判定", pruned: "截断待判定", judged: "已判定",
   ignored: "忽略", cancelled: "已取消",
 };
+const VAL_MODE_LABEL = { full: "完整验证", pruned: "剪枝验证" };
 const fmt = (x, d = 4) => (x === null || x === undefined) ? "-" : Number(x).toFixed(d);
 
 async function loadDataset() {
@@ -173,6 +189,8 @@ function render(s) {
   $("stAcc").textContent = s.best_accuracy != null ? (s.best_accuracy * 100).toFixed(1) + "%" : "-";
   $("stPeak").textContent = `${s.peak_in_flight} / 3`;
   $("stStale").textContent = `${s.stale_streak} / 2`;
+  $("stValMode").textContent = VAL_MODE_LABEL[s.val_mode] || s.val_mode;
+  $("stPruned").textContent = s.val_mode === "pruned" ? (s.n_pruned ?? 0) : "—";
   $("reason").textContent = s.stop_reason || (s.error ? "错误：" + s.error : "");
 
   const rows = s.epochs.map(e => `
@@ -181,9 +199,11 @@ function render(s) {
       <td><span class="badge b-${e.state}">${STATE_LABEL[e.state] || e.state}</span></td>
       <td class="num">${fmt(e.train_loss)}</td>
       <td class="num">${fmt(e.val_loss)}</td>
+      <td class="num">${e.validated_count ?? 0} / ${e.total_val_count || s.n_val}</td>
+      <td>${e.pruned ? '<span class="badge b-yes">截断</span>' : '<span class="badge b-no">否</span>'}</td>
       <td class="note">${e.note || ""}</td>
     </tr>`).join("");
-  $("tbody").innerHTML = rows || '<tr><td colspan="5" class="note">暂无轮次</td></tr>';
+  $("tbody").innerHTML = rows || '<tr><td colspan="7" class="note">暂无轮次</td></tr>';
 
   const terminalStates = ["judged", "ignored", "cancelled"];
   const allSettled = s.epochs.every(e => terminalStates.includes(e.state));
@@ -213,6 +233,8 @@ $("startBtn").onclick = async () => {
     val_delay: parseFloat($("valDelay").value),
     jitter: $("jitter").checked,
     lr: parseFloat($("lr").value),
+    val_mode: $("valMode").value,
+    val_segments: parseInt($("valSegments").value, 10),
   };
   try {
     const r = await fetch("/api/train", {

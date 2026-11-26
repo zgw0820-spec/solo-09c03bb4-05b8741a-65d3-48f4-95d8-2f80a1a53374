@@ -38,6 +38,11 @@ class StartRequest(BaseModel):
     jitter: bool = True
     lr: float = Field(default=model.DEFAULT_LR, gt=0.0, le=20.0)
     seed: int = Field(default=42, ge=0, le=10_000_000)
+    # full：完整验证（每轮算完整个验证集）；pruned：分段剪枝验证
+    val_mode: str = Field(default=engine.FULL)
+    val_segments: int = Field(
+        default=engine.DEFAULT_VAL_SEGMENTS, ge=1, le=100
+    )
 
 
 @app.get("/api/dataset")
@@ -67,6 +72,11 @@ async def start_training(req: StartRequest):
             status_code=409,
             detail=f"训练 {active.id} 仍在进行中，请等待结束后再发起",
         )
+    if req.val_mode not in engine.VAL_MODES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"val_mode 仅支持 {list(engine.VAL_MODES)}，收到 {req.val_mode!r}",
+        )
 
     cfg = engine.TrainConfig(
         max_epochs=req.max_epochs,
@@ -74,6 +84,8 @@ async def start_training(req: StartRequest):
         jitter=req.jitter,
         lr=req.lr,
         seed=req.seed,
+        val_mode=req.val_mode,
+        val_segments=req.val_segments,
     )
     session = engine.new_session(cfg, DATASET)
     SESSIONS[session.id] = session
@@ -121,6 +133,9 @@ async def download_weights(session_id: str):
         best_accuracy=np.float64(session.best_accuracy or 0.0),
         status=np.array(session.status),
         stop_reason=np.array(session.stop_reason),
+        val_mode=np.array(session.config.val_mode),
+        val_segments=np.int64(session.config.val_segments),
+        n_pruned=np.int64(session.n_pruned),
     )
     buf.seek(0)
     filename = f"ups_lr_weights_{session.id}_epoch{session.best_epoch}.npz"

@@ -118,13 +118,24 @@ def sigmoid(z: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-z))
 
 
+def bce_terms(w: np.ndarray, X: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """逐样本二元交叉熵损失（不做平均），供分段剪枝验证使用。
+
+    权重出现 NaN/Inf（学习率过大发散）时返回与样本等长的 +inf 数组，
+    与 ``bce_loss`` 的发散语义一致。
+    """
+    if not np.all(np.isfinite(w)):
+        return np.full(X.shape[0], np.inf, dtype=np.float64)
+    p = sigmoid(X @ w)
+    p = np.clip(p, EPS, 1.0 - EPS)
+    return -(y * np.log(p) + (1.0 - y) * np.log(1.0 - p))
+
+
 def bce_loss(w: np.ndarray, X: np.ndarray, y: np.ndarray) -> float:
     """平均二元交叉熵损失；权重出现 NaN（学习率过大发散）时返回 +inf。"""
     if not np.all(np.isfinite(w)):
         return float("inf")
-    p = sigmoid(X @ w)
-    p = np.clip(p, EPS, 1.0 - EPS)
-    return float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p)))
+    return float(np.mean(bce_terms(w, X, y)))
 
 
 def train_step(

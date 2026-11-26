@@ -87,7 +87,7 @@ class ApiTests(unittest.TestCase):
         final = None
         deadline = time.time() + 60
         valid_states = {
-            "pending", "training", "validating", "returned",
+            "pending", "training", "validating", "returned", "pruned",
             "judged", "ignored", "cancelled",
         }
         while time.time() < deadline:
@@ -120,6 +120,75 @@ class ApiTests(unittest.TestCase):
             float(bundle["best_val_loss"]), final["best_val_loss"], places=10
         )
         self.assertEqual(str(bundle["status"]), final["status"])
+
+    def _wait_done(self, sid, deadline_s=60):
+        deadline = time.time() + deadline_s
+        final = None
+        while time.time() < deadline:
+            _, snap = self._get(f"/api/sessions/{sid}")
+            final = snap
+            if snap["status"] in ("early_stopped", "completed", "failed"):
+                return snap
+            time.sleep(0.05)
+        raise AssertionError(f"会话 {sid} 未在 {deadline_s}s 内结束")
+
+    def _download_weights(self, sid):
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{self.port}/api/sessions/{sid}/weights", timeout=10
+        ) as r:
+            self.assertEqual(r.status, 200)
+            data = r.read()
+        return np.load(__import__("io").BytesIO(data), allow_pickle=True)
+
+    def test_full_and_pruned_modes_end_to_end(self):
+        """同配置下完整/剪枝两种验证：早停轮、最佳轮、下载权重一致。"""
+        params = {"max_epochs": 14, "val_delay": 0.02, "jitter": False, "lr": 3.0}
+
+        _, full_resp = self._post("/api/train", {**params, "val_mode": "full"})
+        full_sid = full_resp["session_id"]
+        full = self._wait_done(full_sid)
+        self.assertEqual(full["val_mode"], "full")
+        full_bundle = self._download_weights(full_sid)
+
+        _, pruned_resp = self._post(
+            "/api/train", {**params, "val_mode": "pruned", "val_segments": 8}
+        )
+        pruned_sid = pruned_resp["session_id"]
+        pruned = self._wait_done(pruned_sid)
+        self.assertEqual(pruned["val_mode"], "pruned")
+        self.assertEqual(pruned["val_segments"], 8)
+        pruned_bundle = self._download_weights(pruned_sid)
+
+        # 需求硬性要求：两种方式结论一致
+        self.assertEqual(pruned["status"], full["status"])
+        self.assertEqual(pruned["best_epoch"], full["best_epoch"])
+        self.assertAlmostEqual(pruned["best_val_loss"], full["best_val_loss"], places=12)
+        np.testing.assert_array_equal(
+            pruned_bundle["weights"], full_bundle["weights"]
+        )
+        self.assertEqual(
+            int(pruned_bundle["best_epoch"]), int(full_bundle["best_epoch"])
+        )
+        # 截断位置受并发调度影响（属正常），这里只校验字段自洽；
+        # 确定性截断行为由 test_engine 的串行用例覆盖
+        self.assertGreaterEqual(pruned["n_pruned"], 0)
+        for ep in pruned["epochs"]:
+            self.assertIn("validated_count", ep)
+            self.assertIn("pruned", ep)
+            if ep["state"] == "judged" and ep["pruned"]:
+                self.assertLess(ep["validated_count"], ep["total_val_count"])
+                self.assertIsNone(ep["val_loss"])
+            if ep["state"] == "judged" and not ep["pruned"]:
+                self.assertEqual(ep["validated_count"], ep["total_val_count"])
+        self.assertEqual(str(pruned_bundle["val_mode"]), "pruned")
+        self.assertEqual(int(pruned_bundle["n_pruned"]), pruned["n_pruned"])
+
+    def test_invalid_val_mode_rejected(self):
+        status, body = self._post(
+            "/api/train", {"max_epochs": 5, "val_delay": 0.0, "val_mode": "bogus"}
+        )
+        self.assertEqual(status, 422)
+        self.assertIn("val_mode", str(body))
 
     def test_running_weights_download_rejected(self):
         _, created = self._post(
